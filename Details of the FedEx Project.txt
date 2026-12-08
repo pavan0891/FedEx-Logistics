@@ -1,0 +1,376 @@
+Your Air bar says 1261.09%, which is really 12.61%. That is higher than the 10.9% in my notebook and previews, for a second reason. The notebook excludes lines where freight is more than 100% of the goods' value (small orders), and the simple MEDIAN(...) measure in the guide doesn't. That mismatch is my omission in the guide.
+
+Fix the measure so it matches the notebook and returns a true fraction:
+
+dax
+Median Freight % of Value =
+DIVIDE(
+    MEDIANX(
+        FILTER(
+            SCMS,
+            NOT ISBLANK(SCMS[Freight_pct_Value]) && SCMS[Freight_pct_Value] <= 100
+        ),
+        SCMS[Freight_pct_Value]
+    ),
+    100
+)
+
+Then select the measure and set Measure tools → Format = Percentage, 1 decimal. Air should show about 10.9%, Air Charter 5.9%, Truck 5.4% and Ocean 3.2%, and the axis will run 0%, 5%, 10%.
+
+If you would rather keep the unfiltered median and only fix the display, set the format to a custom string 0.0"%" instead of Percentage. Be aware the values will then differ from the notebook and the dashboard previews.
+
+The 100% cap and the 681 lines above it are covered by the Lines Freight > Goods Value card, so no information is lost by excluding them from the median.
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+1. Create the measure for the share (Modeling → New measure):
+
+dax
+Line Items % of Total =
+DIVIDE( [Line Items], CALCULATE( [Line Items], ALLSELECTED(SCMS[Country]) ) )
+
+Format it as a Percentage, 1 decimal. ALLSELECTED keeps slicers such as Year working while ignoring the Top N filter, so the share is out of all 43 countries (South Africa = 13.6%).
+
+2. Create a label measure that combines count and share:
+
+dax
+Line Items Label =
+FORMAT( [Line Items], "#,##0" ) & "  (" & FORMAT( [Line Items % of Total], "0.0%" ) & ")"
+
+Make sure Line Items is formatted as a Whole number with thousands separator (the earlier 140600% problem).
+
+3. Build the visual:
+
+Insert a Clustered bar chart.
+Drag SCMS[Country] to Y axis and Line Items to X axis.
+In the Filters pane, open Country, set Filter type = Top N, Show items = Top 10 By value, drag Line Items into the "By value" box, and click Apply filter.
+Drag Line Items Label to Tooltips.
+
+4. Show the combined label: Power BI can't use a text measure as a bar label directly. Use one of these:
+
+Simple: turn on Data labels with Line Items, and set the title to "Top 10 Destination Countries by Shipments". The share shows in the tooltip, and you can add a second visual for the %.
+Exact match to your image: add Line Items Label to Data labels → Values → Show detail field (Format → Data labels → Values → Label contents). In newer versions, use Data labels → Options → Label contents = "Custom" and pick the label measure. If your build doesn't offer this, use the simple option.
+
+5. Sort and format:
+
+⋯ → Sort axis → Line Items → Sort descending, so South Africa is at the top.
+Y axis: turn off the title. X axis: turn the title on and name it "Line items". Set Display units = None.
+Bars → Color: #4D148C, with spacing about 25%.
+Title: bold, centered. Turn on a light grey grid, and set the background to white with a thin border.
+
+You should end up with South Africa 1,406 (13.6%), Nigeria 1,194 (11.6%) and Côte d'Ivoire 1,083 (10.5%). The 79.2% top-10 share can go in a separate card using the same logic, or a subtitle.
+The mistake is mine. I said ALLSELECTED(SCMS[Country]) would ignore the Top N filter, but it doesn't. It keeps filters applied to the visual, and Top N is one of them. That is the same problem I flagged in your Pareto formula.
+
+Fix: use ALL on Country so the Top N filter is ignored in the denominator:
+
+dax
+Line Items % of Total =
+DIVIDE(
+    [Line Items],
+    CALCULATE( [Line Items], ALL(SCMS[Country]) )
+)
+
+After this, South Africa shows 13.6%, Nigeria 11.6% and Côte d'Ivoire 10.5%, matching the notebook. The label measure updates automatically, since it reads this one.
+
+Slicers on other fields (Year, Product Group, Shipment Mode, Fulfill Via) still apply, so the percentages stay "share of all countries within the current selection". The one side effect is that a slicer on Country itself is ignored in the denominator, which is what you want here.
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Line-Item Value Distribution (logscale):
+1. This version uses native visuals, so it supports cross-filtering, slicers, tooltips and drill-through. It looks close to your picture, but the dollar labels will be on every bar rather than only at $10, $100, $1K, and so on. The curve will be a smoothed line rather than a true KDE. I'm assuming your table is SCMS with the column Line_Value.
+
+Step 1: Add a bin key to your data
+
+In Table view, select SCMS and choose New column:
+
+BinKey = IF(SCMS[Line_Value] > 0, INT(LOG10(SCMS[Line_Value]) * 10))
+
+Each key is a tenth of a power of ten. For example, key 30 is $1,000 and key 40 is $10,000. The integer key avoids the decimal-matching problems of FLOOR. You can delete the earlier LogBin and BinLabel columns.
+
+Step 2: Create a Bins table
+
+Go to Modeling → New table:
+
+Bins = SELECTCOLUMNS(GENERATESERIES(0, 70, 1), "BinKey", [Value])
+
+This creates a row for every bin from $1 to $10M, so empty bins still appear and the axis stays continuous.
+
+Step 3: Add label columns to Bins
+
+Select the Bins table and add two columns:
+
+BinStart = POWER(10, Bins[BinKey] / 10)
+BinLabel =
+SWITCH(
+    TRUE(),
+    Bins[BinStart] >= 1000000, "$" & FORMAT(Bins[BinStart] / 1000000, "0.0") & "M",
+    Bins[BinStart] >= 1000,    "$" & FORMAT(Bins[BinStart] / 1000, "0.0") & "K",
+    "$" & FORMAT(Bins[BinStart], "0.0")
+)
+
+Then select BinLabel, go to Column tools → Sort by column, and choose BinKey.
+
+Step 4: Create the relationship
+Open Model view.
+Drag Bins[BinKey] onto SCMS[BinKey].
+Set it to One to many, with Bins on the one side and cross-filter direction Single.
+Step 5: Create the measures
+Line Items = COUNTROWS(SCMS)
+
+This second measure is the orange curve. It is a Gaussian-weighted average of the neighbouring bins' counts:
+
+Smoothed =
+VAR cur = SELECTEDVALUE(Bins[BinKey])
+VAR w =
+    ADDCOLUMNS(
+        FILTER(ALL(Bins[BinKey]), ABS(Bins[BinKey] - cur) <= 4),
+        "wt",  EXP(-0.5 * POWER((Bins[BinKey] - cur) / 2, 2)),
+        "cnt", [Line Items]
+    )
+RETURN
+    DIVIDE(SUMX(w, [wt] * [cnt]), SUMX(w, [wt]))
+
+To make the curve smoother, increase the 2 (the bandwidth) and the 4 (the window). To follow the bars more tightly, decrease them.
+
+Step 6: Build the visual
+Insert a Line and clustered column chart.
+Set X-axis to Bins[BinLabel].
+Set Column y-axis to [Line Items].
+Set Line y-axis to [Smoothed].
+In the Filters pane, add a visual-level filter on Bins[BinKey] to hide empty bins at the ends. Try "is greater than or equal to 3" and "is less than or equal to 68", then adjust to your data.
+Step 7: Format it to match
+Setting	Value
+X-axis type	Categorical
+Columns colour	#FFB280 (light orange)
+Columns → Spacing	Inner padding about 5%
+Line colour	#FF6A00
+Line → Shapes → Smooth	On
+Line markers	Off
+Y-axis	Start at 0, title "Line items"
+X-axis title	"Line item value"
+Gridlines	Light grey (#D0D0D0)
+Title	"Line-Item Value Distribution (log scale)", bold, centred
+Y-axis, secondary	Off, with the same scale as the primary axis
+
+Make the visual wide and set the X-axis label font to about 8 pt, or the labels will be rotated or skipped.
+
+Step 8: Use the interactivity
+Cross-filter. Click a bar to filter the other visuals by that value range. Ctrl+click selects several bars.
+Slicers. Add slicers for country, date and so on. The histogram and curve update automatically.
+Tooltips. Hover to see the bin label and count. To add more, such as total value, drag extra measures into the visual's Tooltips well.
+Drill-through. Create a detail page and use Bins[BinLabel] as the drill-through field.
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Freight Cost per Line (logscale):
+This is the same build as the Line-Item Value histogram, with the freight column, purple colours and a different bin range. I'm assuming your table is SCMS and the column is Freight_Cost. Rename it to match yours.
+
+Step 1: Add a bin key to your data
+
+In Table view, select SCMS and choose New column:
+
+FreightBinKey = IF(SCMS[Freight_Cost] > 0, INT(LOG10(SCMS[Freight_Cost]) * 10))
+
+Each key is a tenth of a power of ten, so key 30 is $1,000 and key 40 is $10,000. Rows with freight of zero or less stay blank because they can't be placed on a log scale.
+
+Step 2: Create a Freight Bins table
+
+Go to Modeling → New table:
+
+FreightBins = SELECTCOLUMNS(GENERATESERIES(0, 60, 1), "FreightBinKey", [Value])
+
+This covers $1 to $1M, which matches the axis in your picture, and it keeps empty bins on the axis so the shape isn't distorted.
+
+Step 3: Add label columns to FreightBins
+
+Select the FreightBins table and add two columns:
+
+BinStart = POWER(10, FreightBins[FreightBinKey] / 10)
+FreightLabel =
+SWITCH(
+    TRUE(),
+    FreightBins[BinStart] >= 1000000, "$" & FORMAT(FreightBins[BinStart] / 1000000, "0.0") & "M",
+    FreightBins[BinStart] >= 1000,    "$" & FORMAT(FreightBins[BinStart] / 1000, "0.0") & "K",
+    "$" & FORMAT(FreightBins[BinStart], "0.0")
+)
+
+Select FreightLabel, go to Column tools → Sort by column, and choose FreightBinKey.
+
+Step 4: Create the relationship
+Open Model view.
+Drag FreightBins[FreightBinKey] onto SCMS[FreightBinKey].
+Set it to One to many, with FreightBins on the one side and cross-filter direction Single.
+Step 5: Create the measures
+Freight Lines = COUNTROWS(SCMS)
+Freight Smoothed =
+VAR cur = SELECTEDVALUE(FreightBins[FreightBinKey])
+VAR w =
+    ADDCOLUMNS(
+        FILTER(ALL(FreightBins[FreightBinKey]), ABS(FreightBins[FreightBinKey] - cur) <= 4),
+        "wt",  EXP(-0.5 * POWER((FreightBins[FreightBinKey] - cur) / 2, 2)),
+        "cnt", [Freight Lines]
+    )
+RETURN
+    DIVIDE(SUMX(w, [wt] * [cnt]), SUMX(w, [wt]))
+
+Freight Smoothed is the dark purple curve. It is a Gaussian-weighted average of the neighbouring bins, and it overlays the bars much like the KDE in your picture. Raise the 2 and the 4 for a smoother curve, or lower them to follow the bars more tightly.
+
+Step 6: Build the visual
+Insert a Line and clustered column chart.
+Set X-axis to FreightBins[FreightLabel].
+Set Column y-axis to [Freight Lines].
+Set Line y-axis to [Freight Smoothed].
+Add a visual-level filter on FreightBins[FreightBinKey] to trim empty bins at the ends. In your picture the data runs from roughly $100 to $300K, so try "is greater than or equal to 20" and "is less than or equal to 55".
+Step 7: Format it to match
+Setting	Value
+X-axis type	Categorical
+Columns colour	#9D7CC4 (light purple)
+Columns → Spacing	Inner padding about 5%
+Line colour	#4B1A8A (dark purple)
+Line → Shapes → Smooth	On
+Line markers	Off
+Y-axis	Start at 0, title "Count"
+X-axis title	"Freight cost (USD)"
+Gridlines	Light grey (#D0D0D0)
+Title	"Freight Cost per Line (log scale)", bold, centred
+Secondary Y-axis	Off, or set to the same scale as the primary axis
+
+Use a small X-axis label font, about 8 pt, and make the visual wide so the labels aren't skipped.
+
+Step 8: Use the interactivity
+Cross-filter. Clicking a bar filters other visuals to freight in that range. Ctrl+click selects several bars.
+Slicers. Slicers for country, date, vendor and so on update both the bars and the curve.
+Tooltips. Drag extra measures, such as total freight or average freight, into the Tooltips well.
+Drill-through. Make a detail page with FreightBins[FreightLabel] as the drill-through field to see the lines in a bin.
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Delivery Delay Distribution (days vs Schedule, log count axis):
+Create the delay column, clipped at ±60 days:
+DelayDays = MAX(-60, MIN(60, DATEDIFF(Lines[ScheduledDate], Lines[DeliveryDate], DAY)))
+
+To match the roughly 2-day bars, wrap it in FLOOR(..., 2).
+2. Insert a Clustered column chart. Put DelayDays on X-axis and Count of rows on Y-axis.
+3. Set the X-axis type to Continuous under X-axis in the Format pane. This is required for the reference line.
+4. Set the Y-axis scale type to Log in the Format pane.
+5. Add the scheduled-date line. In the Analytics pane, choose X-Axis Constant Line, add a line, set the value to 0, style it Dashed, colour it orange, and name it "Scheduled date". Turn the legend on if you want the label.
+6. Colour the columns purple (#6A3FA0).
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Pareto : Shipment value by Destination country:
+Create a total measure:
+Total Value = SUM(Lines[LineValue])
+Create a cumulative % measure:
+Cum % =
+VAR cur = [Total Value]
+VAR tot = CALCULATE([Total Value], ALL(Lines[Country]))
+RETURN
+DIVIDE(
+    SUMX(FILTER(ALL(Lines[Country]), [Total Value] >= cur), [Total Value]),
+    tot
+)
+Insert a Line and clustered column chart. Put Country on X-axis, Total Value on Column y-axis, and Cum % on Line y-axis.
+Sort descending. Use the ⋯ menu, then Sort axis, then Total Value, then Sort descending.
+Format the axes. Format Cum % as a percentage and set the secondary axis to 0–100%. Set the column colour to dark purple (#4B1A8A) and the line to orange with markers on.
+Add the 80% line. In the Analytics pane, add a Y-Axis Constant Line on the secondary axis at 0.8, grey and dashed.
+Rotate the country labels to 45° under X-axis, Values, Angle.
+That step is unreliable for this chart. In a Line and clustered column chart, the Analytics pane's constant line attaches to the primary (column) axis, not the secondary percentage axis, so a line at 0.8 won't appear where you want it. The fix is to draw the 80% line as a second line series.
+
+Step 1: Create a measure
+
+In Report view, right-click the table (SCMS) and choose New measure:
+
+80% Line = 0.8
+
+Select the measure, go to Measure tools, and set the format to Percentage with 0 decimals.
+
+Step 2: Add it to the chart
+Select your Pareto chart (Line and clustered column).
+Drag [80% Line] into the Line y-axis well, below [Cum %].
+
+The chart now has two lines: your orange cumulative line and a flat line at 80%.
+
+Step 3: Format the 80% line
+Open Format visual → Visuals → Lines.
+In the series dropdown, choose 80% Line.
+Set these options:
+Setting	Value
+Color	Grey (#808080)
+Line style	Dashed
+Width	1.5 to 2
+Markers	Off
+
+Leave the Cum % series as it is: orange, solid, with markers on.
+
+Step 4: Check the secondary axis
+
+Under Format visual → Visuals → Y axis → Secondary, confirm the range is Minimum 0 and Maximum 1. The dashed line then sits at 80% and lines up with the percentage labels on the right.
+
+Optional: label the line
+
+Under Lines → Data labels, select the 80% Line series and turn labels on. Power BI will put a label on every point, so use it only if you want one, or leave it off and mention the 80% threshold in the chart title.
+
+If you'd rather use the Analytics pane constant line, you can add it at 0.8, but the pane's Y-axis constant line only works on the primary axis. You'd have to set the primary axis to 0–100% in the same scale, and that's fragile, so the measure approach is better.
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Order Quantity vs Order Value (log10 axes):
+This chart works well as a native scatter plot with a trend line, so it stays fully interactive: cross-filtering, slicers and tooltips. I'm assuming the table SCMS, a Line_Value column, a quantity column called Quantity, and a unique ID column called Line_ID. Rename these to match yours.
+
+Step 1: Create the log columns
+
+In Table view, select SCMS and choose New column for each:
+
+LogQty = IF(SCMS[Quantity] > 0, LOG10(SCMS[Quantity]))
+LogValue = IF(SCMS[Line_Value] > 0, LOG10(SCMS[Line_Value]))
+
+Rows with zero or negative values become blank. They can't be placed on a log scale, and the scatter chart skips them.
+
+I use log10 columns rather than Power BI's built-in log axis because the trend line in your picture is fitted on the log values. A built-in log axis would fit the line on the raw numbers, and it wouldn't look the same.
+
+Step 2: Insert the scatter chart
+In the Visualizations pane, choose Scatter chart.
+Drag LogQty to X Axis.
+Drag LogValue to Y Axis.
+Drag Line_ID to Values (this is the field that gives you one dot per row).
+
+Without the ID in Values, Power BI aggregates everything into a single dot. If LogQty and LogValue show as Sum or Average, click the dropdown next to each one and choose Don't summarize.
+
+Step 3: Format the dots
+
+Go to Format visual → Visual → Markers:
+
+Setting	Value
+Shape	Circle
+Size	3 to 4
+Color	#4B1A8A (dark purple)
+Transparency	about 70%
+
+The transparency makes dense areas darker, which is the effect in your picture.
+
+Step 4: Add the orange trend line
+Select the visual and open the Analytics pane (the magnifying-glass icon).
+Expand Trend line and switch it On.
+Set the colour to #FF6A00, the width to 3, and the transparency to 0%.
+Set the style to Solid.
+Turn off Combine series only if you add a Legend field later.
+
+Power BI draws a linear least-squares fit, which matches your orange line.
+
+Step 5: Match the axes and titles
+
+Under Format visual → Visual:
+
+X axis
+
+Range: Minimum -0.3, Maximum 6
+Title: log10(Quantity)
+Gridlines: On, light grey (#D0D0D0)
+
+Y axis
+
+Range: Minimum -2.5, Maximum 7
+Title: log10(Line value, USD)
+Gridlines: On, light grey
+
+Under General → Title, enter Order Quantity vs Order Value (log10 axes), set it to bold and centre it.
+
+Step 6: Turn off sampling limits
+
+Scatter charts show at most about 3,500 dots by default (high-density sampling), and your picture has far more. In the Format pane, search for sampling and set High density sampling to Off if your dataset is under roughly 30,000 rows. If it is larger, leave sampling On, or the visual will be slow.
+
+Step 7: Make it interactive
+Tooltips. Drag Country, Quantity, Line_Value (set to Don't summarize) and any other fields to the Tooltips well. Hovering a dot then shows the original values rather than the log values.
+Cross-filtering. Select dots, or drag a lasso with the Data/Select tool, to filter the other visuals on the page. Selecting a bar in your histogram highlights matching dots here.
+Slicers. Add slicers for country, date, vendor and so on. The scatter and the trend line recompute for the filtered rows.
+Colour by category (optional). Drag Country to Legend to colour dots by group. Set Combine series to On in the trend line settings if you still want a single overall fit line.
+Zoom. Hover over the visual and use the zoom control, or enable the zoom sliders under Format → Zoom slider.
